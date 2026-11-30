@@ -8,3 +8,8 @@ changes.log.bak_*
 settings.ini
 *.dns
 *.dns.bak_*
+
+# Agent/AI tool artifacts
+.doaid/
+.freebuff/
+graphify-out/
