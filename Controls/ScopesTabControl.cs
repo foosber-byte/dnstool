@@ -411,7 +411,7 @@ namespace DnsToolWinForms.Controls
             });
             var btnRemoveZone = IconFactory.CreateButton(IconFactory.Delete(), "Удалить выбранную зону (в дереве слева)", _toolTip,
                 async (s, e) => await RemoveZoneAsync());
-            var btnReloadZone = IconFactory.CreateButton(IconFactory.RefreshZone(), "Перезагрузить выбранную зону (dnscmd /ZoneReload, только локально)", _toolTip,
+            var btnReloadZone = IconFactory.CreateButton(IconFactory.RefreshZone(), "Перезагрузить выбранную зону (dnscmd /ZoneReload; при удалённом целевом сервере - на нём)", _toolTip,
                 async (s, e) => await ReloadSelectedZoneAsync());
             var btnExportZones = IconFactory.CreateButton(IconFactory.Export(), "Экспортировать зоны текущего сервера в файл...", _toolTip,
                 (s, e) => ExportCurrentServerZones());
@@ -493,7 +493,8 @@ namespace DnsToolWinForms.Controls
             {
                 var confirmInfo = MessageBox.Show(
                     "Это обходной путь для Secondary/read-only зон: строка будет дописана НАПРЯМУЮ " +
-                    "в .dns-файл scope на этой машине, в обход обычного API. Используй, только если " +
+                    "в .dns-файл scope - на сервере, который выбран как \"Целевой сервер\" сверху " +
+                    "(локально, если цель не выбрана), в обход обычного API. Используй, только если " +
                     "обычная \"Добавить запись\" отказывает с ошибкой \"Недопустимый тип зоны DNS\" " +
                     "(WIN32 9611) И зона реально Secondary/read-only.\n\n" +
                     "НЕ используй для AD-интегрированной зоны: там named Zone Scope реплицируется " +
@@ -919,7 +920,8 @@ namespace DnsToolWinForms.Controls
         /// Перезагружает выбранную зону с диска (dnscmd /ZoneReload) - тот же механизм, что уже
         /// используется в файловом режиме для Secondary-зон, но теперь доступен напрямую для
         /// любой зоны: полезно, если запись поправили в обход приложения (руками в файле) и
-        /// нужно, чтобы DNS Server перечитал её без перезапуска всей службы.
+        /// нужно, чтобы DNS Server перечитал её без перезапуска всей службы. При удалённом
+        /// целевом сервере команда направляется на него: dnscmd <server> /ZoneReload.
         /// </summary>
         private async Task ReloadSelectedZoneAsync()
         {
@@ -930,12 +932,15 @@ namespace DnsToolWinForms.Controls
                 return;
             }
 
-            AppendLog($"Перезагружаю зону '{zoneName}' (dnscmd /ZoneReload)...");
-            var result = await Task.Run(() => RunDnscmdZoneReload(zoneName));
+            var serverName = _serverContext.CurrentServer;
+            AppendLog($"Перезагружаю зону '{zoneName}' (dnscmd /ZoneReload{(string.IsNullOrEmpty(serverName) ? "" : $" на сервере {serverName}")})...");
+            var result = await Task.Run(() => RunDnscmdZoneReload(zoneName, serverName));
             AppendLog(result);
 
             var success = result.StartsWith("OK");
-            FileLogger.LogChange("ZONE RELOAD", zoneName, "dnscmd /ZoneReload", success, success ? null : result);
+            FileLogger.LogChange("ZONE RELOAD", zoneName,
+                string.IsNullOrEmpty(serverName) ? "dnscmd /ZoneReload" : $"dnscmd {serverName} /ZoneReload",
+                success, success ? null : result);
             // Список зон не меняется от перезагрузки содержимого - обновлять дерево не нужно.
         }
 
@@ -1282,7 +1287,8 @@ namespace DnsToolWinForms.Controls
                     "Для КАЖДОЙ A/AAAA-записи scope будет проверено наличие PTR в зонах обратного просмотра\n" +
                     "и недостающие PTR-записи будут СОЗДАНЫ на сервере.\n\n" +
                     "Записи без существующей обратной зоны созданы не будут - они попадут в отчёт по завершении.\n" +
-                    "Действие меняет зоны обратного просмотра сервера - убедись, что понимаешь последствия."))
+                    "Действие меняет зоны обратного просмотра сервера - убедись, что понимаешь последствия.",
+                    confirmText: "Создать"))
                 return;
 
             AppendLog($"Прогон по недостающим PTR: scope '{scopeName}' зоны '{zoneName}'...");
@@ -1685,10 +1691,16 @@ namespace DnsToolWinForms.Controls
         /// плоская "System32\dns\<scope>.<зона>.dns" и в подпапке зоны "System32\dns\<зона>\<scope>.dns"
         /// (какой вариант создаст DNS Server - зависит от версии/конфигурации). Порядок не важен:
         /// выбираем тот, который реально существует.
+        /// Когда указан serverName (целевой сервер не локальный), путь строится через admin-share
+        /// "\\<server>\c$\Windows\System32\dns\..." - File.* умеют работать с UNC, поэтому вся
+        /// остальная логика (чтение/бэкап/запись) не меняется.
         /// </summary>
-        private static List<string> ScopeFilePathCandidates(string zoneName, string scopeName)
+        private static List<string> ScopeFilePathCandidates(string zoneName, string scopeName, string serverName = null)
         {
             var dnsRoot = @"C:\Windows\System32\dns";
+            var server = (serverName ?? "").Trim();
+            if (!string.IsNullOrEmpty(server))
+                dnsRoot = $@"\\{server}\c$\Windows\System32\dns";
             // Имена из DNS могут приходить с завершающей точкой ("delotech.ru.") и
             // пробелами по краям - на диске папка/файл названы без них.
             zoneName = (zoneName ?? "").Trim().TrimEnd('.');
@@ -1703,11 +1715,12 @@ namespace DnsToolWinForms.Controls
 
         /// <summary>
         /// Возвращает реально существующий .dns-файл scope (первый найденный из кандидатов)
-        /// или null, если ни один не найден.
+        /// или null, если ни один не найден. При serverName != null ищет на целевом сервере
+        /// по admin-share (\\<server>\c$\...); если шару открыть не удалось, вернётся null.
         /// </summary>
-        private static string FindScopeFilePath(string zoneName, string scopeName)
+        private static string FindScopeFilePath(string zoneName, string scopeName, string serverName = null)
         {
-            foreach (var path in ScopeFilePathCandidates(zoneName, scopeName))
+            foreach (var path in ScopeFilePathCandidates(zoneName, scopeName, serverName))
                 if (File.Exists(path)) return path;
             return null;
         }
@@ -1728,10 +1741,10 @@ namespace DnsToolWinForms.Controls
         /// проверку API не делает - поэтому у Secondary-зон правим файл напрямую и просим DNS
         /// Server перечитать зону.
         ///
-        /// ВСЕГДА выполняется ЛОКАЛЬНО (на этой машине), вне зависимости от настройки "Целевой
-        /// сервер" сверху - потому что вся суть в том, что физический .dns-файл scope лежит
-        /// именно на этом сервере, а не там, куда сейчас может быть направлено удалённое
-        /// управление через WinRM.
+        /// ВСЕГДА выполняется там, где физически лежит .dns-файл scope: при локальном целевом
+        /// сервере - на этой машине, при удалённом - на целевом сервере (файл правится по сети
+        /// через admin-share \\<server>\c$\..., зона перезагружается командой
+        /// "dnscmd <server> /ZoneReload").
         /// </summary>
         private async Task AddRecordToScopeFileAsync()
         {
@@ -1748,21 +1761,29 @@ namespace DnsToolWinForms.Controls
                 return;
             }
 
+            var serverName = _serverContext.CurrentServer;
+            var isRemote = !string.IsNullOrEmpty(serverName);
+
             // Файл scope ищем среди известных раскладок (плоская и в подпапке зоны) - см.
-            // комментарий у ScopeFilePathCandidates.
-            var filePath = FindScopeFilePath(zoneName, scopeName);
+            // комментарий у ScopeFilePathCandidates. При удалённом сервере ищем по admin-share.
+            var filePath = FindScopeFilePath(zoneName, scopeName, serverName);
             if (filePath == null)
             {
                 AppendLog("ОШИБКА: файл scope не найден ни по одному из известных путей:" + Environment.NewLine +
-                          "  " + string.Join(Environment.NewLine + "  ", ScopeFilePathCandidates(zoneName, scopeName)));
+                          "  " + string.Join(Environment.NewLine + "  ",
+                              ScopeFilePathCandidates(zoneName, scopeName, serverName)));
+                if (isRemote)
+                    AppendLog($"Проверь, что с этой машины доступна шара \\\\{serverName}\\c$ " +
+                              "(права администратора на сервере), и что .dns-файл scope лежит именно там.");
                 return;
             }
 
+            var targetLabel = isRemote ? $"на сервере {serverName}" : "на ЭТОЙ машине (локально)";
             var confirm = MessageBox.Show(
                 "Это обходной путь для Secondary/read-only зон: строка допишется НАПРЯМУЮ в файл" +
                 $"{Environment.NewLine}{filePath}{Environment.NewLine}" +
-                "на ЭТОЙ машине (локально, независимо от настройки \"Целевой сервер\" сверху), " +
-                "после чего зона будет перезагружена командой dnscmd /ZoneReload." +
+                $"{targetLabel}, после чего зона будет перезагружена командой dnscmd /ZoneReload" +
+                (isRemote ? $" на сервере {serverName}." : " локально.") +
                 $"{Environment.NewLine}{Environment.NewLine}" +
                 "Это в обход обычных проверок DNS Server API - используй, только если точно " +
                 "понимаешь, что делаешь, и зона реально Secondary/read-only (см. README)." +
@@ -1831,12 +1852,12 @@ namespace DnsToolWinForms.Controls
                 AppendLog($"OK: строка добавлена в файл {filePath}{Environment.NewLine}   (бэкап: {backupPath}){Environment.NewLine}   Строка: {line}");
 
                 AppendLog($"Перезагружаю зону '{zoneName}' (dnscmd /ZoneReload)...");
-                var reloadResult = RunDnscmdZoneReload(zoneName);
+                var reloadResult = RunDnscmdZoneReload(zoneName, serverName);
                 AppendLog(reloadResult);
 
                 var success = reloadResult.StartsWith("OK");
                 if (success)
-                    AppendLog($"OK: запись \"{recordName}\" ({type}) {value} добавлена в зону \"{zoneName}\", scope \"{scopeName}\" (файловый режим).");
+                    AppendLog($"OK: запись \"{recordName}\" ({type}) {value} добавлена в зону \"{zoneName}\", scope \"{scopeName}\" (файловый режим{(isRemote ? $", сервер {serverName}" : "")}).");
                 FileLogger.LogChange("RECORD ADD (файл)", zoneName,
                     $"Scope={scopeName} {type} {recordName} -> {value} | файл={filePath}", success, success ? null : reloadResult);
             }
@@ -1858,7 +1879,8 @@ namespace DnsToolWinForms.Controls
         /// AD-интегрированной зоны: там named Zone Scope реплицируется через AD, а файл на диске -
         /// локальный кэш/бэкап, не источник истины (см. комментарий у AddRecordToScopeFileAsync).
         /// Зеркало AddRecordToScopeFileAsync: правим .dns-файл scope напрямую и просим DNS Server
-        /// перечитать зону. ВСЕГДА локально (файл лежит на этой машине).
+        /// перечитать зону. Выполняется там, где физически лежит файл: при удалённом целевом
+        /// сервере - по admin-share \\<server>\c$\..., reload - "dnscmd <server> /ZoneReload".
         ///
         /// Из файла удаляется ТОЛЬКО строка(и), однозначно совпадающая с выбранной записью
         /// по имени + типу + значению. Если совпадение не одно (не найдено или найдено
@@ -1867,12 +1889,19 @@ namespace DnsToolWinForms.Controls
         /// </summary>
         private async Task<int> DeleteRecordsFromScopeFileAsync(string zoneName, string scopeName, List<PSObject> records)
         {
+            var serverName = _serverContext.CurrentServer;
+            var isRemote = !string.IsNullOrEmpty(serverName);
+
             // Файл scope ищем среди известных раскладок (плоская и в подпапке зоны).
-            var filePath = FindScopeFilePath(zoneName, scopeName);
+            var filePath = FindScopeFilePath(zoneName, scopeName, serverName);
             if (filePath == null)
             {
                 AppendLog("ОШИБКА: файл scope не найден ни по одному из известных путей:" + Environment.NewLine +
-                          "  " + string.Join(Environment.NewLine + "  ", ScopeFilePathCandidates(zoneName, scopeName)));
+                          "  " + string.Join(Environment.NewLine + "  ",
+                              ScopeFilePathCandidates(zoneName, scopeName, serverName)));
+                if (isRemote)
+                    AppendLog($"Проверь, что с этой машины доступна шара \\\\{serverName}\\c$ " +
+                              "(права администратора на сервере), и что .dns-файл scope лежит именно там.");
                 return 0;
             }
 
@@ -1915,7 +1944,7 @@ namespace DnsToolWinForms.Controls
                 AppendLog($"OK: из файла {filePath} удалено строк: {toRemove.Count} (бэкап: {backupPath}).");
 
                 AppendLog($"Перезагружаю зону '{zoneName}' (dnscmd /ZoneReload)...");
-                var reload = RunDnscmdZoneReload(zoneName);
+                var reload = RunDnscmdZoneReload(zoneName, serverName);
                 AppendLog(reload);
                 var ok = reload.StartsWith("OK");
 
@@ -2237,13 +2266,19 @@ namespace DnsToolWinForms.Controls
 
             if (fileFallback.Count > 0)
             {
-                // Файл scope ищем среди известных раскладок (плоская и в подпапке зоны).
-                var filePath = FindScopeFilePath(zoneName, scopeName);
+                // Файл scope ищем среди известных раскладок (плоская и в подпапке зоны);
+                // при удалённом целевом сервере - по admin-share на самом сервере.
+                var serverName = _serverContext.CurrentServer;
+                var isRemote = !string.IsNullOrEmpty(serverName);
+                var filePath = FindScopeFilePath(zoneName, scopeName, serverName);
+                var targetLabel = isRemote
+                    ? $"на сервере {serverName} (по сети, шара \\\\{serverName}\\c$), после чего зона будет перезагружена командой dnscmd {serverName} /ZoneReload"
+                    : "на ЭТОЙ машине (локально, независимо от настройки \"Целевой сервер\" сверху), после чего зона будет перезагружена командой dnscmd /ZoneReload";
                 var what = fileFallback.Count == 1 ? "запись" : $"записи ({fileFallback.Count})";
                 var confirm = MessageBox.Show(
                     $"DNS Server отказал в удалении через API (WIN32 9611: зона файловая / только чтение)." +
-                    $"{Environment.NewLine}{Environment.NewLine}Удалить {what} напрямую из файла scope:{Environment.NewLine}{filePath ?? "(файл scope не найден на диске)"}{Environment.NewLine}" +
-                    $"на ЭТОЙ машине (локально, независимо от настройки \"Целевой сервер\" сверху), после чего зона будет перезагружена командой dnscmd /ZoneReload." +
+                    $"{Environment.NewLine}{Environment.NewLine}Удалить {what} напрямую из файла scope:{Environment.NewLine}{filePath ?? "(файл scope не найден)"}{Environment.NewLine}" +
+                    $"{targetLabel}." +
                     $"{Environment.NewLine}{Environment.NewLine}Удалится только строка, точно совпадающая с выбранной записью по имени, типу и значению. " +
                     $"Перед правкой создаётся резервная копия файла. Если однозначного совпадения нет - файл не трогается." +
                     $"{Environment.NewLine}{Environment.NewLine}НЕ используй для AD-интегрированной зоны: там named Zone Scope реплицируется через AD, " +

@@ -213,15 +213,21 @@ namespace DnsToolWinForms.Services
         /// dnscmd.exe входит в саму роль DNS Server (не отдельный пакет) - должен быть на любом
         /// сервере, где эта роль установлена. /ZoneReload перечитывает конкретную зону с диска,
         /// не трогая остальные зоны и не требуя перезапуска всей службы DNS.
+        /// Когда указан serverName (целевой сервер не локальный), команда направляется на него:
+        /// dnscmd <server> /ZoneReload <zone> (имя сервера - первый аргумент dnscmd). Сам
+        /// dnscmd.exe при этом запускается на этой машине.
         /// </summary>
-        public static string RunDnscmdZoneReload(string zoneName)
+        public static string RunDnscmdZoneReload(string zoneName, string serverName = null)
         {
             try
             {
+                var target = (serverName ?? "").Trim();
                 var psi = new ProcessStartInfo
                 {
                     FileName = "dnscmd.exe",
-                    Arguments = $"/ZoneReload {zoneName}",
+                    Arguments = string.IsNullOrEmpty(target)
+                        ? $"/ZoneReload {zoneName}"
+                        : $"{target} /ZoneReload {zoneName}",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,

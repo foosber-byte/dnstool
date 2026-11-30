@@ -6,16 +6,17 @@ namespace DnsToolWinForms
 {
     /// <summary>
     /// Усиленное окно подтверждения для действий, которые сложно/невозможно отменить
-    /// (удаление зоны, scope, подсети, политики). В отличие от обычного MessageBox:
+    /// (удаление зоны, scope, подсети, политики, массовое создание PTR). В отличие от
+    /// обычного MessageBox:
     /// - крупный текст на ярком фоне, чтобы взгляд точно зацепился за суть;
-    /// - кнопка "Удалить" неактивна первые несколько секунд с видимым отсчётом -
-    ///   не даёт кликнуть на автомате, не читая, что именно удаляется.
+    /// - кнопка подтверждения неактивна первые несколько секунд с видимым отсчётом -
+    ///   не даёт кликнуть на автомате, не читая, что именно подтверждается.
     /// Для менее критичных действий (например удаление одной записи) используем
     /// обычный MessageBox - не нужно нагонять драму на каждое действие.
     /// </summary>
     public static class DangerConfirmDialog
     {
-        public static bool Show(string title, string what, string details, int countdownSeconds = 5)
+        public static bool Show(string title, string what, string details, int countdownSeconds = 5, string confirmText = "Удалить")
         {
             using var dlg = new Form
             {
@@ -68,7 +69,7 @@ namespace DnsToolWinForms
 
             var btnOk = new Button
             {
-                Text = $"Удалить ({countdownSeconds})",
+                Text = $"{confirmText} ({countdownSeconds})",
                 Enabled = false,
                 DialogResult = DialogResult.OK,
                 Location = new Point(340, 185),
@@ -95,13 +96,13 @@ namespace DnsToolWinForms
                 if (remaining <= 0)
                 {
                     timer.Stop();
-                    btnOk.Text = "Удалить";
+                    btnOk.Text = confirmText;
                     btnOk.Enabled = true;
                     dlg.AcceptButton = btnOk;
                 }
                 else
                 {
-                    btnOk.Text = $"Удалить ({remaining})";
+                    btnOk.Text = $"{confirmText} ({remaining})";
                 }
             };
             timer.Start();
