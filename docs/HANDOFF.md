@@ -9,6 +9,17 @@
 
 ---
 
+- 2026-11-30 дом (KERTEE-PC) — **Релиз v3.0.1** (коммит b1b2952, тег v3.0.1
+  запушен, GitHub Release верифицирован: zip 664546 + .sig, подпись VALID).
+  Фикс кнопки подтверждения PTR-диалога («Создать» вместо «Удалить»,
+  DangerConfirmDialog + параметр confirmText). Фикс файловых операций A+B:
+  при удалённом сервере .dns-файл правится через \\server\c$, dnscmd reload
+  идёт на сервер (RunDnscmdZoneReload/ScopeFilePathCandidates + serverName),
+  диалоги пишут где операция. Тесты 227/227. Версия теперь только в
+  AppVersion.cs (одноместо). make-release.ps1 требует -PublishDir
+  (bin\Release\net48\publish). Жду: живой тест CreatePtr/backfill без
+  reverse-зоны и файловых операций на реальном сервере.
+
 - 2026-11-26 дом (KERTEE-PC) — **Релиз v3.0.0** (тег = 28ec935, GitHub Release
   верифицирован: zip 664044 + .sig). Три фичи PTR (CreatePtr при добавлении/
   импорте, создание обратной зоны при создании прямой, backfill PTR по scope)
