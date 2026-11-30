@@ -17,7 +17,8 @@ namespace DnsToolWinForms
     public static class PtrBackfillDialog
     {
         public static void Run(IWin32Window owner, ReverseDnsService service,
-            string zoneName, string scopeName, string serverLabel)
+            string zoneName, string scopeName, string serverLabel,
+            System.Collections.Generic.ISet<string> allowedZones = null)
         {            using var dlg = new Form
             {
                 Text = $"Недостающие PTR записи - {zoneName} / {scopeName} ({serverLabel})",
@@ -130,7 +131,8 @@ namespace DnsToolWinForms
                         statusText => ((IProgress<string>)uiStatus).Report(statusText),
                         () => cancelled,
                         (reverseZone, ptrName, targetFqdn) => FileLogger.LogChange(
-                            "PTR BACKFILL", reverseZone, $"PTR {ptrName} -> {targetFqdn} (прогон по scope \"{scopeName}\")", true));
+                            "PTR BACKFILL", reverseZone, $"PTR {ptrName} -> {targetFqdn} (прогон по scope \"{scopeName}\")", true),
+                        allowedZones);
                 }
                 catch (Exception ex)
                 {
@@ -157,9 +159,12 @@ namespace DnsToolWinForms
                 var ok = rows.Count(r => r.Status == "OK");
                 var already = rows.Count(r => r.Status == "Уже есть");
                 var noZone = rows.Count(r => r.Status == "Нет reverse-зоны");
-                var failed = rows.Count(r => r.Status != "OK" && r.Status != "Уже есть" && r.Status != "Нет reverse-зоны");
+                var excluded = rows.Count(r => r.Status == "Зона исключена");
+                var failed = rows.Count(r => r.Status != "OK" && r.Status != "Уже есть" &&
+                                             r.Status != "Нет reverse-зоны" && r.Status != "Зона исключена");
 
                 lblSummary.Text = $"Создано: {ok}   Уже было: {already}   Нет reverse-зоны: {noZone}" +
+                                  (excluded > 0 ? $"   Зона исключена: {excluded}" : "") +
                                   (failed > 0 ? $"   Ошибок: {failed}" : "");
                 lblSummary.ForeColor = noZone > 0 ? Color.Firebrick : Color.DimGray;
                 lblSummary.Visible = true;
@@ -168,6 +173,7 @@ namespace DnsToolWinForms
                 {
                     var item = new ListViewItem(new[] { r.RecordName ?? "", r.Ip ?? "", r.RequiredZone ?? "", r.Status ?? "" });
                     if (r.Status == "Нет reverse-зоны") item.ForeColor = Color.Firebrick;
+                    else if (r.Status == "Зона исключена") item.ForeColor = Color.DimGray;
                     else if (r.Status == "OK") item.ForeColor = Color.FromArgb(30, 130, 76);
                     lst.Items.Add(item);
                 }

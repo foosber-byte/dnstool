@@ -8,14 +8,14 @@ using System.Threading.Tasks;
 
 namespace DnsToolWinForms.Services
 {
-    /// <summary>Одна строка итога прогона «добавить недостающие PTR».</summary>
-    public sealed class PtrBackfillResultRow
-    {
-        public string RecordName;
-        public string Ip;
-        public string RequiredZone; // обратная зона, куда попал бы PTR ("10.168.192.in-addr.arpa")
-        public string Status;       // "OK" / "Уже есть" / "Нет reverse-зоны" / "Ошибка: <текст>"
-    }
+        /// <summary>Одна строка итога прогона «добавить недостающие PTR».</summary>
+        public sealed class PtrBackfillResultRow
+        {
+            public string RecordName;
+            public string Ip;
+            public string RequiredZone; // обратная зона, куда попал бы PTR ("10.168.192.in-addr.arpa")
+            public string Status;       // "OK" / "Уже есть" / "Нет reverse-зоны" / "Зона исключена" / "Ошибка: <текст>"
+        }
 
     /// <summary>
     /// Прогон по A/AAAA-записям scope и создание недостающих PTR-записей в зонах
@@ -120,17 +120,22 @@ namespace DnsToolWinForms.Services
         /// Полный прогон: A/AAAA-записи scope -> недостающие PTR. Пропускает wildcard ("*")
         /// и специальные адреса (link-local/loopback/multicast) - PTR для них не имеет смысла.
         /// Не создаёт PTR на адрес без существующей обратной зоны (статус "Нет reverse-зоны") -
-        /// осознанное решение: автосоздание зон тут неожиданно. reportProgress - процент 0..100
-        /// (вызывается из фонового потока, вызывающий обязан маршалить в UI сам),
-        /// reportStatus - текст статуса, isCancelled - кооперативная отмена,
-        /// onCreated - вызывается после КАЖДОГО успешного создания PTR (для журнала изменений).
+        /// осознанное решение: автосоздание зон тут неожиданно.
+        /// allowedZones - выбранные пользователем обратные зоны; записи, чей PTR попал бы
+        /// в невыбранную зону, не создаются (статус "Зона исключена").
+        /// null/пустой набор = обрабатываются все обратные зоны.
+        /// reportProgress - процент 0..100 (вызывается из фонового потока, вызывающий
+        /// обязан маршалить в UI сам), reportStatus - текст статуса, isCancelled -
+        /// кооперативная отмена, onCreated - вызывается после КАЖДОГО успешного
+        /// создания PTR (для журнала изменений).
         /// </summary>
         public async Task<List<PtrBackfillResultRow>> BackfillPtrsAsync(
             string zoneName, string scopeName,
             Action<int> reportProgress,
             Action<string> reportStatus,
             Func<bool> isCancelled = null,
-            Action<string, string, string> onCreated = null)
+            Action<string, string, string> onCreated = null,
+            ISet<string> allowedZones = null)
         {
             var rows = new List<PtrBackfillResultRow>();
 
@@ -158,25 +163,14 @@ namespace DnsToolWinForms.Services
             if (!DnsOutcome.WasSuccess(zonesLog))
                 throw new InvalidOperationException("Не удалось получить список зон сервера: " + zonesLog);
 
-            var reverseZones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var z in zones)
-            {
-                var zName = z.Properties["ZoneName"]?.Value?.ToString();
-                if (string.IsNullOrEmpty(zName)) continue;
-                var zType = z.Properties["ZoneType"]?.Value?.ToString() ?? "";
-                if (zType.Equals("Forwarder", StringComparison.OrdinalIgnoreCase) ||
-                    zType.Equals("Stub", StringComparison.OrdinalIgnoreCase)) continue;
-                var isReverse = DnsHelper.GetBool(z, "IsReverseLookupZone")
-                                || zName.EndsWith(".in-addr.arpa", StringComparison.OrdinalIgnoreCase)
-                                || zName.EndsWith(".ip6.arpa", StringComparison.OrdinalIgnoreCase);
-                if (isReverse) reverseZones.Add(zName.TrimEnd('.'));
-            }
+            var reverseZones = ExtractReverseZoneNames(zones);
 
             // 3. Существующие PTR по ВСЕМ обратным зонам (они лежат в reverse-зонах, не в прямой):
             //    один запрос на зону - обычно их единицы. Ключ "зона|имя" ("10.168.192.in-addr.arpa|5").
             var existingPtrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var rz in reverseZones)
             {
+                if (allowedZones != null && allowedZones.Count > 0 && !allowedZones.Contains(rz)) continue;
                 var ptrParams = new Dictionary<string, object> { ["ZoneName"] = rz, ["RRType"] = "PTR" };
                 var (ptrRecords, ptrLog) = await Task.Run(() => _runner.Invoke("Get-DnsServerResourceRecord", ptrParams));
                 if (!DnsOutcome.WasSuccess(ptrLog)) continue;
@@ -201,6 +195,10 @@ namespace DnsToolWinForms.Services
                 if (targetZone == null)
                 {
                     rows.Add(new PtrBackfillResultRow { RecordName = name, Ip = ip, RequiredZone = full ?? "?", Status = "Нет reverse-зоны" });
+                }
+                else if (allowedZones != null && allowedZones.Count > 0 && !allowedZones.Contains(targetZone))
+                {
+                    rows.Add(new PtrBackfillResultRow { RecordName = name, Ip = ip, RequiredZone = targetZone, Status = "Зона исключена" });
                 }
                 else
                 {
@@ -251,6 +249,29 @@ namespace DnsToolWinForms.Services
         }
 
         /// <summary>
+        /// Имена всех обратных зон из списка зон сервера (Forwarder/Stub исключаются -
+        /// в них PTR не живёт). Общее с окном выбора зон, чтобы там и в прогоне
+        /// список зон совпадал один в один.
+        /// </summary>
+        public static HashSet<string> ExtractReverseZoneNames(List<PSObject> zones)
+        {
+            var reverseZones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var z in zones)
+            {
+                var zName = z.Properties["ZoneName"]?.Value?.ToString();
+                if (string.IsNullOrEmpty(zName)) continue;
+                var zType = z.Properties["ZoneType"]?.Value?.ToString() ?? "";
+                if (zType.Equals("Forwarder", StringComparison.OrdinalIgnoreCase) ||
+                    zType.Equals("Stub", StringComparison.OrdinalIgnoreCase)) continue;
+                var isReverse = DnsHelper.GetBool(z, "IsReverseLookupZone")
+                                || zName.EndsWith(".in-addr.arpa", StringComparison.OrdinalIgnoreCase)
+                                || zName.EndsWith(".ip6.arpa", StringComparison.OrdinalIgnoreCase);
+                if (isReverse) reverseZones.Add(zName.TrimEnd('.'));
+            }
+            return reverseZones;
+        }
+
+        /// <summary>
         /// FQDN цели PTR: относительное имя хоста получает суффикс зоны ("srv2" -> "srv2.corp.local"),
         /// полное имя или алиас со своей точкой остаётся как есть.
         /// </summary>
@@ -275,7 +296,6 @@ namespace DnsToolWinForms.Services
                 var b = ip.GetAddressBytes();
                 if (b[0] == 127 || b[0] == 0 || b[0] >= 224) return true;    // loopback/this-network/multicast+broadcast
                 if (b[0] == 169 && b[1] == 254) return true;                 // link-local APIPA
-                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;   // CGNAT 100.64/10
                 if (b[0] == 192 && b[1] == 0 && b[2] == 2) return true;      // TEST-NET-1
                 if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return true;  // benchmark
                 if (b[0] == 198 && b[1] == 51 && b[2] == 100) return true;   // TEST-NET-2

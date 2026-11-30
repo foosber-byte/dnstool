@@ -78,7 +78,7 @@ namespace DnsToolWinForms.Tests
         [InlineData("169.254.1.5", true)]   // APIPA
         [InlineData("224.0.0.1", true)]     // multicast
         [InlineData("255.255.255.255", true)] // broadcast
-        [InlineData("100.64.0.1", true)]    // CGNAT
+        [InlineData("100.64.0.1", false)]   // 100.64/10 - НАТ-адреса пользователя, обрабатываем
         [InlineData("192.168.10.5", false)] // обычный частный - создаём
         [InlineData("10.0.1.10", false)]
         [InlineData("8.8.8.8", false)]
@@ -175,6 +175,93 @@ namespace DnsToolWinForms.Tests
             Assert.Equal("Нет reverse-зоны", row.Status);
             Assert.Equal("5.10.168.192.in-addr.arpa", row.RequiredZone);
             Assert.DoesNotContain(runner.Calls, c => c.Cmdlet == "Add-DnsServerResourceRecordPtr");
+        }
+
+        // ---------- allowedZones / "Зона исключена" ----------
+
+        [Fact]
+        public void ExtractReverseZoneNames_FiltersForwarderStub_KeepsReverse()
+        {
+            var zones = new List<System.Management.Automation.PSObject>
+            {
+                TestObjects.Zone("10.168.192.in-addr.arpa", "Primary"),
+                TestObjects.Zone("254.68.100.in-addr.arpa", "Primary"),
+                TestObjects.Zone("corp.local", "Primary"),
+                TestObjects.Zone("other.local", "Forwarder", isReverse: true), // даже reverse-форвардера не берём
+                TestObjects.Zone("0.168.192.in-addr.arpa", "Stub")
+            };
+
+            var names = ReverseDnsService.ExtractReverseZoneNames(zones);
+
+            Assert.Equal(new[] { "10.168.192.in-addr.arpa", "254.68.100.in-addr.arpa" }, names.OrderBy(n => n));
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Backfill_AllowedZones_ExcludedZoneNotCreated()
+        {
+            var runner = new FakeDnsCommandRunner();
+
+            // Две A-записи: одна уходит в выбранную зону 10.168.192.in-addr.arpa,
+            // вторая (NAT 100.68.254.x) - в невыбранную 254.68.100.in-addr.arpa.
+            runner.Enqueue(new List<System.Management.Automation.PSObject>
+            {
+                TestObjects.ResourceRecordA("srv1", "192.168.10.5"),
+                TestObjects.ResourceRecordA("dc1-nat", "100.68.254.10")
+            });
+            runner.Enqueue(new List<System.Management.Automation.PSObject>
+            {
+                TestObjects.Zone("corp.local", "Primary"),
+                TestObjects.Zone("10.168.192.in-addr.arpa", "Primary"),
+                TestObjects.Zone("254.68.100.in-addr.arpa", "Primary")
+            });
+            runner.Enqueue(new List<System.Management.Automation.PSObject>()); // PTR существующие: только выбранная зона запрашивается
+
+            var svc = new ReverseDnsService(runner);
+            var rows = await svc.BackfillPtrsAsync("corp.local", "s1", _ => { }, _ => { },
+                null, null, new HashSet<string>(new[] { "10.168.192.in-addr.arpa" }));
+
+            Assert.Equal(2, rows.Count);
+            Assert.Contains(rows, r => r.RecordName == "srv1" && r.Status == "OK");
+            var excluded = Assert.Single(rows, r => r.RecordName == "dc1-nat");
+            Assert.Equal("Зона исключена", excluded.Status);
+            Assert.Equal("254.68.100.in-addr.arpa", excluded.RequiredZone);
+
+            // Создание - только в выбранную зону; исключённая не запрашивалась и не писалась.
+            var addCalls = runner.Calls.Where(c => c.Cmdlet == "Add-DnsServerResourceRecordPtr").ToList();
+            var addCall = Assert.Single(addCalls);
+            Assert.Equal("10.168.192.in-addr.arpa", addCall.Parameters["ZoneName"]);
+
+            var ptrReads = runner.Calls
+                .Where(c => c.Cmdlet == "Get-DnsServerResourceRecord" && c.Parameters.ContainsKey("RRType"))
+                .ToList();
+            var ptrRead = Assert.Single(ptrReads); // 254.100.in-addr.arpa не запрашивалась вовсе
+            Assert.Equal("10.168.192.in-addr.arpa", ptrRead.Parameters["ZoneName"]);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Backfill_EmptyAllowedZones_MeansAllZones()
+        {
+            var runner = new FakeDnsCommandRunner();
+
+            runner.Enqueue(new List<System.Management.Automation.PSObject>
+            {
+                TestObjects.ResourceRecordA("dc1-nat", "100.68.254.10")
+            });
+            runner.Enqueue(new List<System.Management.Automation.PSObject>
+            {
+                TestObjects.Zone("corp.local", "Primary"),
+                TestObjects.Zone("254.68.100.in-addr.arpa", "Primary")
+            });
+            runner.Enqueue(new List<System.Management.Automation.PSObject>()); // существующие PTR зоны 254.68.100...
+            runner.Enqueue(new List<System.Management.Automation.PSObject>()); // Add PTR
+
+            var svc = new ReverseDnsService(runner);
+            var rows = await svc.BackfillPtrsAsync("corp.local", "s1", _ => { }, _ => { });
+
+            var row = Assert.Single(rows);
+            Assert.Equal("OK", row.Status); // 100.68.254.x больше не отбрасывается как CGNAT
+            var addCall = Assert.Single(runner.Calls, c => c.Cmdlet == "Add-DnsServerResourceRecordPtr");
+            Assert.Equal("254.68.100.in-addr.arpa", addCall.Parameters["ZoneName"]);
         }
     }
 }

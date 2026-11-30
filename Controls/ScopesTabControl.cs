@@ -1267,9 +1267,10 @@ namespace DnsToolWinForms.Controls
         /// <summary>
         /// «Добавить недостающие PTR записи в зону обратного просмотра»: прогон по всем
         /// A/AAAA-записям выбранного scope, создание PTR там, где их ещё нет. Перед запуском -
-        /// усиленное подтверждение (пользователь должен понимать, что массово меняет
-        /// зоны обратного просмотра на сервере). Прогресс и итог - в модальном окне
-        /// PtrBackfillDialog; записи без обратной зоны попадают в итоговый отчёт.
+        /// выбор обрабатываемых обратных зон и усиленное подтверждение (пользователь должен
+        /// понимать, что массово меняет зоны обратного просмотра на сервере). Прогресс и итог -
+        /// в модальном окне PtrBackfillDialog; записи без обратной зоны и с исключённой зоной
+        /// попадают в итоговый отчёт.
         /// </summary>
         private async Task BackfillPtrsAsync()
         {
@@ -1281,10 +1282,30 @@ namespace DnsToolWinForms.Controls
                 return;
             }
 
+            AppendLog("Получаю обратные зоны сервера...");
+            var (zoneResults, zoneLog) = await _scopeService.GetAllZonesAsync();
+            if (!WasSuccess(zoneLog))
+            {
+                MessageBox.Show(this, "Не удалось получить список зон сервера:\n" + zoneLog,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            var reverseZones = ReverseDnsService.ExtractReverseZoneNames(zoneResults);
+            if (reverseZones.Count == 0)
+            {
+                MessageBox.Show(this, "На сервере нет ни одной зоны обратного просмотра - прогону некуда создавать PTR.",
+                    "Нет обратных зон", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var allowedZones = ReverseZoneSelectDialog.Show(this, reverseZones);
+            if (allowedZones == null) return;
+
             if (!DangerConfirmDialog.Show(
                     "Создание PTR записей",
                     $"   Прогон по scope \"{scopeName}\" зоны \"{zoneName}\"?",
-                    "Для КАЖДОЙ A/AAAA-записи scope будет проверено наличие PTR в зонах обратного просмотра\n" +
+                    $"Будут обрабатываться {allowedZones.Count} из {reverseZones.Count} обратных зон.\n" +
+                    "Для КАЖДОЙ A/AAAA-записи scope будет проверено наличие PTR в выбранных зонах обратного просмотра\n" +
                     "и недостающие PTR-записи будут СОЗДАНЫ на сервере.\n\n" +
                     "Записи без существующей обратной зоны созданы не будут - они попадут в отчёт по завершении.\n" +
                     "Действие меняет зоны обратного просмотра сервера - убедись, что понимаешь последствия.",
@@ -1293,7 +1314,7 @@ namespace DnsToolWinForms.Controls
 
             AppendLog($"Прогон по недостающим PTR: scope '{scopeName}' зоны '{zoneName}'...");
             var service = new ReverseDnsService(_runner);
-            PtrBackfillDialog.Run(this, service, zoneName, scopeName, CurrentServerLabel());
+            PtrBackfillDialog.Run(this, service, zoneName, scopeName, CurrentServerLabel(), allowedZones);
             AppendLog("Прогон по PTR завершён (детали - в итоговом окне).");
             await RefreshRecordsAsync();
         }
